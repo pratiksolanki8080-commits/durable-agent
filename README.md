@@ -1,206 +1,183 @@
+<div align="center">
+
 # Durable Agent
 
-**Crash-resilient, budget-aware agent runtime written in Rust.**
+**Crash-resilient + hard-budget agent runtime in pure Rust**
 
-The #1 reason AI agents fail in production is not model quality.
+[![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](LICENSE-MIT)
+[![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)](https://www.rust-lang.org/)
+[![Status](https://img.shields.io/badge/status-v0.1%20active-brightgreen.svg)]()
 
-It is this:
+*The parts of an agent that must never be left to the LLM: control flow, money, and recovery.*
 
-- Process dies mid-run → all progress lost
-- Agent retries the same broken tool call forever
-- Token bill explodes overnight
-- No way to resume exactly where it left off
-
-**Durable Agent** fixes that.
-
-It gives you:
-
-- **Durable execution** — every step is checkpointed. Crash? Resume.
-- **Hard budget guards** — integer micro-dollar limits that the runtime enforces, not the prompt
-- **Deterministic control flow** — the runtime owns retries, timeouts, and state transitions. The LLM only fills slots.
-- **Single static binary** — no Python runtime, no GIL, no dependency hell
-- **Observability first** — structured traces, cost per step, resume points
+</div>
 
 ---
 
-## Why this exists
+### The problem (real, measured, expensive)
 
-In 2025–2026 thousands of teams shipped ReAct-style agents.
+In 2025–2026 almost every team that moved agents past demos hit the same failures:
 
-Most of them hit the same wall:
+| Failure | What actually happens | Real cost |
+|---------|-----------------------|-----------|
+| Process dies / OOM / deploy | All in-memory progress lost | Full restart + wasted tokens |
+| Infinite tool retry | Agent loops on 422 / timeout | Documented $40 → $50k bills |
+| Soft budget in the prompt | LLM ignores it under pressure | Unpredictable spend |
+| Control flow inside the model | Impossible to debug or audit | Engineering time |
 
-| Failure mode | What happens | Cost |
-|--------------|--------------|------|
-| Crash / OOM / deploy | Progress lost, full restart | High token waste |
-| Infinite tool retry | Agent loops on 422 / timeout | $50–$50k surprise bills |
-| Soft budget in prompt | LLM ignores it under pressure | Unpredictable spend |
-| Non-deterministic flow | Impossible to debug or audit | Engineering time |
-
-Existing frameworks focus on making agents *smarter*.  
-Durable Agent focuses on making them *survivable*.
+Existing frameworks make agents *smarter*.  
+**Durable Agent** makes them *survivable and financially bounded*.
 
 ---
 
-## Core Guarantees
+### What Durable Agent gives you
 
-1. **At-least-once step execution with idempotency keys**
-2. **Exact resume from last successful checkpoint**
-3. **Hard budget ceiling** (runtime kills the run when hit)
-4. **Bounded retries** with exponential backoff + jitter
-5. **Full event log** for every state transition
+| Guarantee | Implementation |
+|-----------|----------------|
+| **Crash recovery** | Checkpoint after every successful step. Resume exactly where you left off. |
+| **Hard budget ceiling** | Integer micro-USD arithmetic. Runtime kills the run — the LLM never sees the decision. |
+| **Bounded retries** | Explicit max attempts + exponential backoff. No infinite loops. |
+| **Deterministic control flow** | Workflow graph owned by Rust. LLM only fills step content. |
+| **Single static binary** | No Python runtime, no GIL, no dependency hell. |
+| **Observability** | Structured event log + per-step cost accounting. |
 
 ---
 
-## Quick Start
+### Quick Start
 
 ```bash
-# Requires Rust 1.75+
-cargo install durable-agent --locked
-
-# or build from source
 git clone https://github.com/pratiksolanki8080-commits/durable-agent
 cd durable-agent
 cargo build --release
+
+# Demo with mock provider (no API key needed)
+cargo run -p durable-cli -- demo --budget-usd 0.25
 ```
 
-### Minimal example
+#### Minimal code
 
 ```rust
-use durable_agent::{
-    Runtime, Workflow, Step, Budget, RetryPolicy,
-};
+use durable_agent::{Budget, Runtime, Step, Workflow};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let budget = Budget::from_usd(0.50); // hard limit
+    let runtime = Runtime::local_mock("./checkpoints")?;
 
-    let workflow = Workflow::new("research-task")
-        .step(Step::llm("plan").prompt("Break the question into sub-tasks"))
-        .step(Step::tool("search").max_retries(3))
+    let workflow = Workflow::new("research")
+        .step(Step::llm("plan").prompt("Break the question into 3 sub-tasks"))
+        .step(Step::llm("answer").prompt("Answer each sub-task"))
         .step(Step::llm("synthesize").prompt("Write the final answer"))
-        .budget(budget)
-        .retry(RetryPolicy::exponential(3));
+        .budget(Budget::from_usd(0.50))   // hard ceiling
+        .build();
 
-    let mut runtime = Runtime::local("./checkpoints")?;
     let result = runtime.run(workflow).await?;
-
     println!("{}", result.output);
     println!("Cost: ${:.4}", result.cost_usd());
     Ok(())
 }
 ```
 
-If the process dies after the search step, the next `runtime.run(...)` resumes from the synthesize step automatically.
+Kill the process after any step. Re-run the same binary. It continues from the last successful checkpoint.
 
 ---
 
-## Architecture
+### Architecture
 
 ```
-┌──────────────────────────────────────────────────────┐
-│                      Durable Agent Runtime                       │
-├──────────────────────────────────────────────────────┤
-│  Workflow Definition (deterministic graph)                       │
-│     ┌────────┐    ┌────────┐    ┌────────┐                   │
-│     │  Step 1 │────│  Step 2 │────│  Step N │                   │
-│     └────────┘    └────────┘    └────────┘                   │
-├──────────────────────────────────────────────────────┤
-│  Checkpoint Store (local / S3 / sqlite)                           │
-│  Budget Engine (integer micro-USD)                                │
-│  Retry & Timeout Controller                                       │
-│  Event Log + OpenTelemetry                                        │
-└──────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────┐
+│                 Durable Agent Runtime                   │
+├─────────────────────────────────────────────────────────┤
+│  Workflow Definition (deterministic step graph)         │
+│     Step 1 ──► Step 2 ──► ... ──► Step N                │
+├─────────────────────────────────────────────────────────┤
+│  Checkpoint Store   (local fs / planned: S3, sqlite)    │
+│  Budget Engine      (integer micro-USD, exact)          │
+│  Retry Controller   (bounded + backoff)                 │
+│  Provider Layer     (OpenAI-compatible + mock)          │
+│  Event Log          (structured, cost-aware)            │
+└─────────────────────────────────────────────────────────┘
 ```
 
-The LLM is only allowed to produce structured outputs inside a step.  
-It never controls the loop, the budget, or the retry policy.
+The LLM is only allowed to produce the *content* of a step.  
+It never decides whether to continue, how many times to retry, or whether the budget is exhausted.
 
 ---
 
-## Key Features
+### Honest positioning (is this novel?)
 
-### 1. Durable Checkpoints
-Every completed step writes a snapshot. On restart the runtime loads the latest snapshot and continues.
+**Short answer:** The individual ideas are not brand-new. The focused combination is still rare and useful.
 
-### 2. Hard Budget Enforcement
-```rust
-Budget::from_usd(1.25)           // $1.25 hard ceiling
-Budget::from_micro_usd(250_000)  // exact integer arithmetic
-```
-When the ceiling is hit the run is marked `BudgetExceeded` and stops cleanly.
+| Project | Focus | Overlap with us |
+|---------|-------|-----------------|
+| **Allen 1.0** | Durable harness, FSM policy, micro-USD | Closest — stronger on leases & side-effect fencing |
+| **Everruns** | Full agent platform + Raft shards | Much larger scope, multi-agent scale |
+| **Troupekit** | Crash-resilient resume | Resume only, lighter on budget |
+| **Zart / Restate / Temporal** | General durable execution | Heavier infrastructure, not agent-first |
+| **LangGraph** | Python graph + checkpoints | Different language & softness of guarantees |
 
-### 3. Bounded Retries
-```rust
-RetryPolicy::exponential(max_attempts: 4)
-    .with_jitter(0.2)
-    .on_status_codes(vec![429, 502, 503])
-```
+**Where Durable Agent sits:**
 
-### 4. Pluggable Model Providers
-OpenAI, Anthropic, local OpenAI-compatible endpoints, and a mock provider for tests.
+- Lightweight, embeddable Rust library (not a platform you operate)
+- **Hard integer budget** as a first-class, non-bypassable primitive
+- Simple local-first checkpointing that works with zero infra
+- Explicit design goal: stop the $50k surprise bill and the “I lost 3 hours of work” crash
 
-### 5. Observability
-- Structured JSON event log
-- Per-step token + cost accounting
-- OpenTelemetry hooks (optional feature)
+It is not trying to replace Temporal or Everruns.  
+It is the small, sharp tool you drop into a binary when you need “this agent must not lose progress and must not exceed $X”.
+
+That niche is still under-served.
 
 ---
 
-## Project Structure
+### Current status (v0.1)
+
+**Done**
+- Core runtime + step graph
+- Local filesystem checkpoints
+- Exact micro-USD budget engine
+- OpenAI-compatible + mock providers
+- CLI demo
+- Basic retry policy
+
+**Next (high priority)**
+- [ ] Proper resume of spent budget from checkpoint
+- [ ] Idempotency keys for tool side-effects
+- [ ] Human-in-the-loop approval step
+- [ ] SQLite / S3 checkpoint backends
+- [ ] Structured output validation per step
+- [ ] OpenTelemetry traces
+
+---
+
+### Project layout
 
 ```
 durable-agent/
 ├── crates/
-│   ├── durable-agent/          # main library + re-exports
-│   ├── durable-runtime/        # core engine
-│   ├── durable-checkpoint/     # storage backends
-│   ├── durable-budget/         # integer budget engine
-│   ├── durable-provider/       # LLM providers
-│   └── durable-cli/            # command line tool
+│   ├── durable-agent/        # public API
+│   ├── durable-runtime/      # workflow engine
+│   ├── durable-budget/       # integer money
+│   ├── durable-checkpoint/   # storage backends
+│   ├── durable-provider/     # LLM providers
+│   └── durable-cli/          # command line
 ├── examples/
-│   ├── simple_research.rs
-│   └── resume_after_crash.rs
-├── docs/
-│   ├── DESIGN.md
-│   └── BUDGET.md
-└── tests/
+├── docs/DESIGN.md
+└── README.md
 ```
 
 ---
 
-## Real-World Problem This Solves
-
-Teams running agents in production report:
-
-- Overnight jobs that die at 80% and must be restarted from scratch
-- Agents that spend $40–$50k in retry loops (real Mandiant / Google Cloud incidents)
-- Inability to give finance a predictable cost envelope
-- Debugging black boxes because control flow lived inside the prompt
-
-Durable Agent moves the dangerous parts (loop, money, retries) into deterministic Rust code that can be tested, audited, and reasoned about.
-
----
-
-## Status
-
-**v0.1** — Core runtime, local checkpoint store, budget engine, OpenAI-compatible provider, CLI, examples.
-
-Roadmap:
-- [ ] S3 / Redis checkpoint backends
-- [ ] Human-in-the-loop approval steps
-- [ ] Multi-agent handoff primitives
-- [ ] Web dashboard for live runs
-- [ ] WASM step sandboxing
-
----
-
-## License
+### License
 
 MIT OR Apache-2.0
 
 ---
 
-**Built by Pratik Solanki**  
-Looking for AI infrastructure / agent runtime / systems roles.
+<div align="center">
 
-If you have been burned by a runaway agent bill or a crashed overnight job, this is for you. Star the repo and open an issue with the failure mode you want solved next.
+**Built by Pratik Solanki**  
+AI systems • Agent infrastructure • Looking for internships / new-grad roles
+
+If you have ever lost a long agent run to a crash or woken up to a surprise bill, star the repo and tell me the failure mode you want solved next.
+
+</div>
