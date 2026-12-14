@@ -1,0 +1,7 @@
+/target
+**/*.rs.bk
+Cargo.lock
+.checkpoints/
+tmp_checkpoints/
+.DS_Store
+.env
